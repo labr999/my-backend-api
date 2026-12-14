@@ -5,6 +5,8 @@ const fs = require('fs');
 const iconv = require('iconv-lite');
 const { Server } = require('socket.io');
 const { chromium } = require('playwright');
+const zlib = require('zlib');
+const crypto = require('crypto');
 
 const APP_VERSION = '2.9.56';
 const DISPLAY_VERSION = 'V2.9.56';
@@ -60,7 +62,7 @@ fs.mkdirSync(DATA_DIR, { recursive: true });
 function readJson(f, d) { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return d; } }
 // ---- 永久儲存：有 DATABASE_URL（Neon Postgres）就把整個資料庫存一份到雲端，否則只用本機 JSON ----
 // Render 免費方案的檔案會在睡眠／重啟／部署後重置，所以要靠外部資料庫保存。
-let pgPool = null, pgReady = false, pgTimer = null, pgDirty = false, pgSaving = false, pgLastSave = null, pgError = '';
+let pgPool = null, pgReady = false, pgTimer = null, pgDirty = false, pgSaving = false, pgLastSave = null, pgError = '', pgLastHash = '';
 if (process.env.DATABASE_URL) {
   try {
     const { Pool } = require('pg');
@@ -74,9 +76,14 @@ async function flushPg() {
   if (pgSaving) { pgTimer = setTimeout(flushPg, 1500); return; }
   pgSaving = true; pgDirty = false;
   try {
+    const raw = JSON.stringify(db);
+    const hash = crypto.createHash('sha256').update(raw).digest('hex');
+    if (hash === pgLastHash) { pgLastSave = new Date().toISOString(); return; }
+    const packed = 'gz:' + zlib.gzipSync(raw, { level: 9 }).toString('base64');
     await pgPool.query(
       'INSERT INTO xq_store (id, data, updated_at) VALUES ($1, $2, now()) ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()',
-      ['db', JSON.stringify(db)]);
+      ['db', packed]);
+    pgLastHash = hash;
     pgLastSave = new Date().toISOString(); pgError = '';
   } catch (e) {
     pgDirty = true; pgError = e.message; console.error('[pg] 儲存失敗', e.message);
@@ -91,7 +98,8 @@ async function loadPg() {
     await pgPool.query('CREATE TABLE IF NOT EXISTS xq_store (id text PRIMARY KEY, data text NOT NULL, updated_at timestamptz DEFAULT now())');
     const r = await pgPool.query('SELECT data FROM xq_store WHERE id = $1', ['db']);
     if (r.rows.length) {
-      const d = JSON.parse(r.rows[0].data);
+      const stored = r.rows[0].data;
+      const d = JSON.parse(stored.startsWith('gz:') ? zlib.gunzipSync(Buffer.from(stored.slice(3), 'base64')).toString('utf8') : stored);
       db.players = Array.isArray(d.players) ? d.players : [];
       db.games = Array.isArray(d.games) ? d.games : [];
       db.playlists = Array.isArray(d.playlists) ? d.playlists : (db.playlists || []);
@@ -117,7 +125,7 @@ async function loadPg() {
 function saveFile() { const t = DB_FILE + '.tmp'; fs.writeFileSync(t, JSON.stringify(db, null, 2), 'utf8'); fs.renameSync(t, DB_FILE); }
 function save() {
   saveFile();
-  if (pgPool && pgReady) { pgDirty = true; if (!pgTimer) pgTimer = setTimeout(flushPg, 1500); }
+  if (pgPool && pgReady) { pgDirty = true; if (pgTimer) clearTimeout(pgTimer); pgTimer = setTimeout(flushPg, 60000); }
 }
 async function shutdown(sig) {
   try { if (pgTimer) { clearTimeout(pgTimer); } if (pgDirty) await flushPg(); } catch {}
@@ -594,6 +602,7 @@ async function fetchWithBrowser(url) {
   const browser = await chromium.launch({ headless: true, args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage', '--disable-gpu'] });
   try {
     const page = await browser.newPage({ locale: 'zh-TW' });
+    await page.route('**/*', route => ['image', 'media', 'font'].includes(route.request().resourceType()) ? route.abort() : route.continue());
     page.setDefaultTimeout(10000);
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 10000 });
     await page.waitForTimeout(500);
