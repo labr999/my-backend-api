@@ -63,7 +63,7 @@ button:disabled{opacity:.5}
 </main>
 <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
 <script src="/xqrecog.js?v=1.0"></script>
-<script src="/xqgame.js?v=1.7"></script>
+<script src="/xqgame.js?v=1.8"></script>
 <script>
 const VERSION = '1.2';
 const HF = 'https://huggingface.co/spaces/yolo12138/Chinese_Chess_Recognition/resolve/4bcaf91777effa645040ee76d008d45c2ffc03f3/onnx/';
@@ -172,7 +172,7 @@ async function scanFile(file, idx, n) {
   }
   function feed(rows, t) {
     const ev = T.feed(rows, t);
-    if (ev && ev !== 'move') log('  ' + Math.round(t) + ' 秒：' + ({ start: '開局', setup: '擺局（從中局開始）', newgame: '新的一盤', takeback: '退回', 'move-resync': '同一方連走', 'start-bridge': '開局（前 ' + (T.bridged || 0) + ' 步沒看清楚，已從開局推算補上）', bridge: '補上 ' + (T.bridged || 0) + ' 步（被擋住或走太快，推算）' }[ev] || ev));
+    if (ev && ev !== 'move') log('  ' + Math.round(t) + ' 秒：' + ({ start: '開局', setup: '擺局（從中局開始）', newgame: '新的一盤', takeback: '退回', resume: '回到原節點接回主線', 'move-resync': '同一方連走', 'start-bridge': '開局（前 ' + (T.bridged || 0) + ' 步沒看清楚，已從開局推算補上）', bridge: '補上 ' + (T.bridged || 0) + ' 步（被擋住或走太快，推算）' }[ev] || ev));
     if (T.cur) $('curMoves').textContent = T.cur.moves.map((m, i) => (i % 2 === 0 ? (i / 2 + 1) + '. ' : '') + m.cn).join(' ');
   }
   for (let t = t0; t <= t1 && !stopFlag; t += step) {

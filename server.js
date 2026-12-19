@@ -8,8 +8,8 @@ const { chromium } = require('playwright');
 const zlib = require('zlib');
 const crypto = require('crypto');
 
-const APP_VERSION = '2.9.56';
-const DISPLAY_VERSION = 'V2.9.56';
+const APP_VERSION = '2.9.57';
+const DISPLAY_VERSION = 'V2.9.57';
 
 // 繁簡轉換對照表（涵蓋象棋大師、棋手名、棋規術語與常見字）
 const T2S_MAP = {

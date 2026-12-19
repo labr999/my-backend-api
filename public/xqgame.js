@@ -153,11 +153,58 @@
    *  - 回到開局 → 新的一盤；擺出其他合理局面（穩定 3 次）→ 分支（擺局）。
    */
   class Tracker {
-    constructor() { this.segs = []; this.cur = null; this.prev = null; this.stable = 0; this.takebacks = 0; this.start = fromFen(START_FEN); this.pending = null; }
+    constructor() { this.segs = []; this.cur = null; this.prev = null; this.stable = 0; this.takebacks = 0; this.start = fromFen(START_FEN); this.pending = null; this.nodes = []; this.nodeByHash = new Map(); this.currentNodeId = null; this.resumes = 0; }
+    /* V2.9.57 節點接回：每手存節點 {id,parentId,move,fen,fenHash,timestamp,seg,ply}，fenHash 索引。
+     * 講者走變化後回到先前局面（跳切、多步退回、或從擺局分支回到主線）時，
+     * 先命中舊節點切換 current 繼續，不再被前向推算誤判或切成新段中斷。 */
+    _boardKey(pos) { return pos.b.map(r => r.map(x => x || '.').join('')).join('/'); }
+    _recordNode(seg, ply, t) {
+      const pos = seg.hist[ply]; if (!pos) return null;
+      const fen = toFen(pos), fenHash = this._boardKey(pos);
+      const node = { id: this.nodes.length, parentId: ply > 0 ? (seg.nodeIds && seg.nodeIds[ply - 1] != null ? seg.nodeIds[ply - 1] : null) : null,
+        move: ply > 0 && seg.moves[ply - 1] ? seg.moves[ply - 1].cn : null, fen, fenHash, timestamp: t, seg, ply };
+      this.nodes.push(node);
+      if (!this.nodeByHash.has(fenHash)) this.nodeByHash.set(fenHash, []);
+      this.nodeByHash.get(fenHash).push(node.id);
+      seg.nodeIds = seg.nodeIds || []; seg.nodeIds[ply] = node.id;
+      this.currentNodeId = node.id;
+      return node;
+    }
+    _preserveTail(seg, ply) {
+      // 退回時把被截掉的尾段（變化）保留成分支段，太短的由 games(minMoves) 過濾
+      const tail = seg.moves.slice(ply);
+      if (!tail.length) return;
+      const branch = { startPos: copy(seg.hist[ply]), pos: copy(seg.hist[seg.hist.length - 1]),
+        hist: seg.hist.slice(ply).map(copy), moves: tail.slice(), t0: tail[0].t, setup: true, cont: true, preserved: true, turnKnown: seg.turnKnown, nodeIds: [] };
+      this.segs.push(branch);
+      for (let i = 0; i < branch.hist.length; i++) this._recordNode(branch, i, i ? branch.moves[i - 1].t : branch.t0);
+    }
+    _resumeTo(rows, t) {
+      const hid = hiddenCount(rows); if (hid > 12) return null;
+      let cands;
+      if (hid === 0) { const ids = this.nodeByHash.get(rows.join('/')) || []; cands = ids.slice().reverse().map(id => this.nodes[id]); }
+      else cands = this.nodes.slice().reverse();
+      for (const node of cands) {
+        if (!node || node.ply === 0) continue; // 回到開局交給 newgame，不截掉上一盤
+        const seg = node.seg;
+        if (seg.preserved) continue; // 保留的變化尾段只作紀錄，不搶主線接回
+        if (node.ply > seg.moves.length || !seg.hist[node.ply]) continue; // 合併/撤步留下的失效節點
+        if (seg === this.cur && node.ply === seg.moves.length) continue; // 目前局面本身
+        if (mismatch(rows, seg.hist[node.ply]) !== 0) continue;
+        const back = seg === this.cur ? seg.moves.length - node.ply : 0;
+        this._preserveTail(seg, node.ply);
+        seg.hist.length = node.ply + 1; seg.moves.length = node.ply; seg.pos = copy(seg.hist[node.ply]);
+        if (seg.nodeIds) seg.nodeIds.length = node.ply + 1;
+        this.cur = seg; this.currentNodeId = node.id;
+        this.takebacks += back; this.resumes++;
+        return back === 1 ? 'takeback' : 'resume';
+      }
+      return null;
+    }
     _newSeg(pos, t, setup) {
-      if (this.cur && this.cur.moves.length === 0 && this.cur.setup === setup) { this.cur.startPos = copy(pos); this.cur.pos = copy(pos); this.cur.hist = [copy(pos)]; this.cur.t0 = t; return; }
+      if (this.cur && this.cur.moves.length === 0 && this.cur.setup === setup) { this.cur.startPos = copy(pos); this.cur.pos = copy(pos); this.cur.hist = [copy(pos)]; this.cur.t0 = t; this.cur.nodeIds = []; this._recordNode(this.cur, 0, t); return; }
       const seg = { startPos: copy(pos), pos: copy(pos), hist: [copy(pos)], moves: [], t0: t, setup, turnKnown: !setup };
-      this.segs.push(seg); this.cur = seg;
+      this.segs.push(seg); this.cur = seg; this._recordNode(seg, 0, t);
     }
     _apply(mv, t, side) {
       const s = this.cur; if (!s.turnKnown) { s.pos.turn = side; s.startPos.turn = side; s.hist[0].turn = side; s.turnKnown = true; }
@@ -189,7 +236,7 @@
         }
       }
       const cap = !!s.pos.b[mv[1][0]][mv[1][1]];
-      const cn = moveCn({ b: s.pos.b, turn: side }, mv); s.pos = make({ b: s.pos.b, turn: side }, mv); s.hist.push(copy(s.pos)); s.moves.push({ mv, cn, t, side, cap });
+      const cn = moveCn({ b: s.pos.b, turn: side }, mv); s.pos = make({ b: s.pos.b, turn: side }, mv); s.hist.push(copy(s.pos)); s.moves.push({ mv, cn, t, side, cap }); this._recordNode(s, s.moves.length, t);
     }
     feed(rows, t) {
       const hid = hiddenCount(rows);
@@ -199,6 +246,9 @@
       this.prev = rows;
       const s = this.cur;
       if (this.stable < 2) {
+        // V2.9.57：整盤精確命中舊節點（跳切回原局面）證據夠強，先接回，
+        // 否則下面的快速推算會把「回到原節點」編成前向著法而中斷主線
+        if (s && mismatch(rows, s.pos) !== 0) { const r0 = this._resumeTo(rows, t); if (r0) return r0; }
         // V2.9.33：老師連續快走時畫面很少連續兩次一樣 → 只要一步合法著法能「唯一且完全」對上就先記下
         if (!s || hid > 12 || mismatch(rows, s.pos) === 0) return null;
         const sides1 = s.turnKnown ? [s.pos.turn] : ['w', 'b']; let hit = null, cnt = 0;
@@ -226,10 +276,9 @@
       }
       const d0 = mismatch(rows, s.pos);
       if (d0 === 0) { if (s.moves.length) s.moves[s.moves.length - 1].seen = true; return null; } // V2.9.44：這一步的局面有穩定看到過
-      // 退回上一步
-      if (s.moves.length && mismatch(rows, s.hist[s.hist.length - 2]) === 0) {
-        s.hist.pop(); s.moves.pop(); s.pos = copy(s.hist[s.hist.length - 1]); this.takebacks++; return 'takeback';
-      }
+      // V2.9.57：先查節點接回（退回一步／多步跳回／從分支回到主線），命中舊節點就切換繼續，
+      // 不要讓後面的前向著法、推算或擺局判定把「回到原節點」誤判成新局面而中斷
+      const resumed = this._resumeTo(rows, t); if (resumed) return resumed;
       const sides = s.turnKnown ? [s.pos.turn] : ['w', 'b'];
       let best = null;
       for (const side of sides) for (const mv of legal(s.pos, side)) {
@@ -264,10 +313,6 @@
       if (best && best.d === 1 && best.n === 1 && d0 >= 3) { this._apply(best.mv, t, best.side); return 'move'; }
       // 新的一盤或擺局
       if (mismatch(rows, this.start) <= 3) { if (s.moves.length) { this._newSeg(this.start, t, false); return 'newgame'; } return null; }
-      // V2.9.31：退回好幾步（老師倒回前面講解）
-      for (let k = s.hist.length - 3; k >= 0; k--) if (mismatch(rows, s.hist[k]) === 0 && hid <= 12) {
-        const n = s.hist.length - 1 - k; s.hist.length = k + 1; s.moves.length = k; s.pos = copy(s.hist[k]); this.takebacks += n; return 'takeback';
-      }
       // V2.9.31：被主播擋住或走太快 → 畫面穩定時從目前局面推算（最多 8 步，被擋的格子不限制）
       if ((this.stable === 2 || this.stable % 3 === 0) && this.stable <= 9 && d0 >= 2 && hid <= 40) {
         // 先找完全對上的；找不到再容許 1 格誤讀（至少 2 步）
